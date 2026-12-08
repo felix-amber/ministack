@@ -1283,6 +1283,56 @@ async def _handle_sqs_messages_request(method: str, path: str, headers: dict, qu
     return 200, {"Content-Type": "application/json"}, json.dumps(response).encode()
 
 
+_ESM_DRAIN_PATH = "/_ministack/esm/drain"
+_ESM_DRAIN_DEFAULT_TIMEOUT = 30.0
+_ESM_DRAIN_MAX_TIMEOUT = 300.0
+
+
+async def _handle_esm_drain_request(method: str, path: str, query_params: dict):
+    """`POST /_ministack/esm/drain` waits until DynamoDB stream mappings have
+    handled every record. Filters: ?UUID, ?FunctionName, ?account, ?region;
+    ?timeout in seconds (default 30).
+    408 lists the mappings still pending."""
+    if path != _ESM_DRAIN_PATH or method != "POST":
+        return None
+
+    def _param(name):
+        raw = query_params.get(name)
+        return raw[0] if isinstance(raw, (list, tuple)) else raw
+
+    def _bad_request(error_type, message):
+        return 400, {"Content-Type": "application/json"}, json.dumps(
+            {"__type": error_type, "message": message}).encode()
+
+    account_id = _param("account")
+    if account_id is not None and not _12_DIGIT_RE.match(account_id):
+        return _bad_request("InvalidAccountID", f"Account ID must be 12 digits, got: {account_id}")
+
+    timeout = _ESM_DRAIN_DEFAULT_TIMEOUT
+    if _param("timeout") is not None:
+        try:
+            timeout = float(_param("timeout"))
+        except ValueError:
+            timeout = -1.0
+        if not 0 < timeout <= _ESM_DRAIN_MAX_TIMEOUT:
+            return _bad_request(
+                "InvalidParameterValue",
+                f"timeout must be above 0 and at most {int(_ESM_DRAIN_MAX_TIMEOUT)} seconds",
+            )
+
+    backlog = _get_module("lambda_svc").dynamodb_stream_backlog
+    filters = (_param("UUID"), _param("FunctionName"), account_id, _param("region"))
+    deadline = time.monotonic() + timeout
+    while True:
+        pending = await asyncio.to_thread(backlog, *filters)
+        if not pending:
+            return 200, {"Content-Type": "application/json"}, json.dumps({"drained": True}).encode()
+        if time.monotonic() >= deadline:
+            return 408, {"Content-Type": "application/json"}, json.dumps(
+                {"drained": False, "EventSourceMappings": pending}).encode()
+        await asyncio.sleep(0.02)
+
+
 _SNS_SMS_PATH = "/_ministack/sns/sms-messages"
 
 
@@ -1401,6 +1451,10 @@ async def _handle_pre_body_request(method: str, path: str, headers: dict, query_
         return response
 
     response = await _handle_sns_sms_messages_request(method, path, headers, query_params)
+    if response is not None:
+        return response
+
+    response = await _handle_esm_drain_request(method, path, query_params)
     if response is not None:
         return response
 

@@ -8908,6 +8908,63 @@ def _poll_dynamodb_streams():
     return processed_any
 
 
+def dynamodb_stream_backlog(uuid=None, function_name=None, account_id=None, region=None) -> list[dict]:
+    """Enabled DynamoDB stream mappings with records not yet handled, for
+    ``POST /_ministack/esm/drain``. The poller advances a position only after the
+    function returns, so a batch in flight still counts."""
+    from ministack.services import dynamodb as _ddb
+
+    if getattr(_ddb, "_stream_records", None) is None:
+        return []
+
+    pending = []
+    for acct_id, esm_region, esm in _iter_all_esms():
+        if (
+            (uuid and esm.get("UUID") != uuid)
+            or (function_name and function_name not in (esm.get("FunctionName"), esm.get("FunctionArn")))
+            or (account_id and acct_id != account_id)
+            or (region and esm_region != region)
+            or not esm.get("Enabled", True)
+        ):
+            continue
+        account_token = _request_account_id.set(acct_id)
+        region_token = _request_region.set(esm_region)
+        try:
+            source_arn = esm.get("EventSourceArn", "")
+            try:
+                source_spec = parse_arn(source_arn)
+            except ArnParseError:
+                continue
+            if source_spec.account_id != get_account_id() or source_spec.region != get_region():
+                continue
+            table_stream = _dynamodb_stream_table_from_arn_spec(source_spec)
+            if table_stream is None:
+                continue
+            table_name, _stream_label = table_stream
+            table = _ddb._tables.get(table_name)
+            if not table or table.get("LatestStreamArn") != source_arn:
+                continue
+            horizon = _ddb.stream_start_position(table_name)
+            end = _ddb.stream_end_position(table_name)
+            with _dynamodb_stream_positions_lock:
+                pos = _dynamodb_stream_positions.get(esm["UUID"])
+            if pos is None:
+                pos = horizon if esm.get("StartingPosition") == "TRIM_HORIZON" else end
+            remaining = end - max(pos, horizon)
+            if remaining > 0:
+                pending.append({
+                    "UUID": esm["UUID"],
+                    "FunctionArn": esm.get("FunctionArn"),
+                    "EventSourceArn": source_arn,
+                    "PendingRecords": remaining,
+                    "LastProcessingResult": esm.get("LastProcessingResult"),
+                })
+        finally:
+            _request_account_id.reset(account_token)
+            _request_region.reset(region_token)
+    return pending
+
+
 # ---------------------------------------------------------------------------
 # Function URL Config
 # ---------------------------------------------------------------------------
